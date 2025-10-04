@@ -20,6 +20,17 @@ import torch.distributed as dist
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 #torch._inductor.config.coordinate_descent_tuning = True # we have banned this flag for new records because it causes compilation to take 30min
 
+# optional Weights & Biases logging
+wandb = None
+_wandb_available = False
+try:
+    import wandb as _wandb
+    wandb = _wandb
+    _wandb_available = True
+except Exception:
+    wandb = None
+    _wandb_available = False
+
 # -----------------------------------------------------------------------------
 # Custom operators: FP8 matmul by @YouJiacheng
 
@@ -157,6 +168,7 @@ class Muon(torch.optim.Optimizer):
             group_params = [p for p in params if p.shape == size]
             param_groups.append(dict(params=group_params))
         super().__init__(param_groups, defaults)
+        self.global_grad_norm = 0.0
 
     @torch.no_grad()
     def step(self):
@@ -178,6 +190,7 @@ class Muon(torch.optim.Optimizer):
                 reduce_scatter_futures.append(dist.reduce_scatter(grad, grad_pad[base_i:base_i + world_size], op=dist.ReduceOp.AVG, async_op=True).get_future())
 
         idx = 0
+        all_rmsnorm_tensor_lists: list[list[Tensor]] = []
         for group in self.param_groups:
             params: list[Tensor] = group["params"]
             params_pad = params + [torch.empty_like(params[-1])] * world_size
@@ -192,7 +205,11 @@ class Muon(torch.optim.Optimizer):
                     state = self.state[p]
                     if len(state) == 0:
                         state["momentum_buffer"] = torch.zeros_like(grad)
+                        state["grad_norm"] = torch.zeros(size=(), dtype=grad.dtype, device=grad.device)
                     momentum_buffer = state["momentum_buffer"]
+                    # Here `grad` contains the actual gradient, averaged across all workers, for this parameter
+                    # We compute the norm of the gradient.
+                    state["grad_norm"].copy_(torch.linalg.vector_norm(grad))
                     p.mul_(1 - eff_weight_decay)
                     momentum_buffer.lerp_(grad, 1 - momentum)
                     grad = grad.lerp_(momentum_buffer, momentum)
@@ -200,7 +217,28 @@ class Muon(torch.optim.Optimizer):
                     p.add_(other=v, alpha=-eff_lr)
                 idx += 1
                 all_reduce_futures.append(dist.all_gather(params_pad[base_i:base_i + world_size], params_pad[base_i + rank], async_op=True).get_future())
+
+
+            # Now that we've updated all params, and we've computed the grad_norm for all params in their corresponding device,
+            # we can gather all grad norms to the master process to compute the global grad norm.
+            for base_i in range(0, len(params), world_size):
+                p = params_pad[base_i + rank]
+
+                if master_process:
+                    rmsnorm_tensor_list = [torch.zeros(size=(), dtype=torch.float64, device=p.device) for _ in range(world_size)]
+                    all_rmsnorm_tensor_lists.append(rmsnorm_tensor_list)
+                else:
+                    rmsnorm_tensor_list = None
+
+                if base_i + rank < len(params):
+                    grad_norm_f64 = self.state[p]["grad_norm"].to(dtype=torch.float64)
+                    input_tensor = grad_norm_f64.mul(grad_norm_f64).mul(p.numel())
+                else:
+                    input_tensor = torch.zeros(size=(), dtype=torch.float64, device=p.device)
+                all_reduce_futures.append(dist.gather(input_tensor, rmsnorm_tensor_list, dst=0, async_op=True).get_future())
         torch.futures.collect_all(all_reduce_futures).wait()
+        if master_process:
+            self.global_grad_norm = sum(t for ls in all_rmsnorm_tensor_lists for t in ls).item() ** 0.5
 
 class DistAdam(torch.optim.Optimizer):
     def __init__(self, params, lr: float = 1e-3, betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8, weight_decay: float = 0.01):
@@ -517,7 +555,7 @@ def find_batch_starts(tokens: Tensor, pos: int, local_batch_size: int, max_batch
     start = boundary_positions[0].item()
     starts = []
     for i in range(1, len(boundary_positions)):
-        end = boundary_positions[i].item() 
+        end = boundary_positions[i].item()
         if end - start >= local_batch_size:
             starts.append(start) # append start once end pos is confirmed
             if len(starts) == dist.get_world_size():
@@ -533,7 +571,7 @@ def distributed_data_generator(filename_pattern: str, batch_size: int, align_to_
     local_batch_size = batch_size // world_size
     file_iter = iter(files) # use itertools.cycle(files) instead if you want to do multi-epoch training
     tokens, pos = _load_data_shard(next(file_iter)), 0
-    max_batch_span = 2 * batch_size if align_to_bos else batch_size # provide buffer to handle samples up to length local_batch_size
+    max_batch_span = 4 * batch_size if align_to_bos else batch_size # provide buffer to handle samples up to length local_batch_size
     while True:
         if pos + max_batch_span + 1 >= len(tokens):
             tokens, pos = _load_data_shard(next(file_iter)), 0
@@ -559,7 +597,7 @@ class Hyperparameters:
     val_files = "data/fineweb10B/fineweb_val_*.bin" # input .bin to eval validation loss on
     val_tokens = 10485760 # how many tokens of validation data? it's important to keep this fixed for consistent comparisons
     train_seq_len = 48*1024 # FlexAttention sequence length
-    val_seq_len = 4*64*1024 # FlexAttention sequence length for validation
+    val_seq_len = 64*1024 # FlexAttention sequence length for validation
     # optimization
     num_iterations = 1750 # number of iterations to run
     cooldown_frac = 0.45 # fraction of training spent cooling down the learning rate
@@ -571,7 +609,6 @@ args = Hyperparameters()
 # torchrun sets these env variables
 rank = int(os.environ["RANK"])
 world_size = int(os.environ["WORLD_SIZE"])
-assert world_size == 8 # this code is designed for 8xH100
 assert torch.cuda.is_available()
 device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
 torch.cuda.set_device(device)
@@ -604,6 +641,25 @@ def nvidia_smi():
     return subprocess.run(["nvidia-smi"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
 print0(nvidia_smi())
 print0("="*100)
+
+# print total batch size (tokens) and initialize wandb
+total_batch_size_tokens = world_size * args.train_seq_len
+print0(f"Total batch size (tokens): {total_batch_size_tokens}", console=True)
+if master_process and _wandb_available:
+    try:
+        wandb_project = os.environ.get("WANDB_PROJECT", "modded-nanogpt")
+        wandb_entity = os.environ.get("WANDB_ENTITY")
+        wandb.init(project=wandb_project, entity=wandb_entity, name=str(run_id), config={
+            "train_seq_len": args.train_seq_len,
+            "val_seq_len": args.val_seq_len,
+            "num_iterations": args.num_iterations,
+            "cooldown_frac": args.cooldown_frac,
+            "world_size": world_size,
+            "total_batch_size_tokens": total_batch_size_tokens,
+        }, reinit=True, anonymous="allow")
+    except Exception as e:
+        print0(f"wandb init failed: {e}", console=True)
+        _wandb_available = False
 
 model: nn.Module = GPT(vocab_size=50257, num_layers=12, num_heads=6, model_dim=768, max_seq_len=max(args.train_seq_len, args.val_seq_len)).cuda()
 for m in model.modules():
@@ -696,15 +752,28 @@ for step in range(train_steps + 1):
         assert args.val_tokens % val_batch_size == 0
         val_steps = args.val_tokens // val_batch_size
         val_loader = distributed_data_generator(args.val_files, val_batch_size, align_to_bos=False)
-        val_loss = 0
+        # compute gradient of the first batch
+        model.zero_grad(set_to_none=True)
+        val_loss = model(*next(val_loader), get_window_size_blocks(step))
+        val_loss.backward()
+        optimizer2.step()  # step only optimizer2 (Muon) to compute grad norm of the weights
+        grad_norm = optimizer2.global_grad_norm
+        model.zero_grad(set_to_none=True)
+
+        val_loss = val_loss.detach()
         with torch.no_grad():
-            for _ in range(val_steps):
+            for _ in range(1, val_steps):
                 inputs, targets = next(val_loader)
                 val_loss += model(inputs, targets, get_window_size_blocks(step))
         val_loss /= val_steps
         del val_loader
         dist.all_reduce(val_loss, op=dist.ReduceOp.AVG)
-        print0(f"step:{step}/{train_steps} val_loss:{val_loss:.4f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
+        print0(f"step:{step}/{train_steps} val_loss:{val_loss:.4f} val_grad_norm:{grad_norm:.4f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
+        if _wandb_available and master_process:
+            try:
+                wandb.log({"val/loss": val_loss.item(), "val/grad_norm": grad_norm}, step=step)
+            except Exception as e:
+                print0(f"wandb log failed at step {step}: {e}", console=True)
         model.train()
         # start the clock again
         torch.cuda.synchronize()
@@ -720,7 +789,10 @@ for step in range(train_steps + 1):
 
     # --------------- TRAINING SECTION -----------------
     inputs, targets = next(train_loader)
-    model(inputs, targets, get_window_size_blocks(step)).backward()
+    loss = model(inputs, targets, get_window_size_blocks(step))
+    loss.backward()
+    loss_value = float(loss.detach().item())
+    del loss
     # set optimization hyperparameters
     for opt in optimizers:
         for group in opt.param_groups:
@@ -731,12 +803,25 @@ for step in range(train_steps + 1):
     # step the optimizers
     for opt in optimizers:
         opt.step()
+    grad_norm = optimizer2.global_grad_norm
     # null the gradients
     model.zero_grad(set_to_none=True)
     # logging
     approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
-    print0(f"step:{step+1}/{train_steps} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
+    # print step loss to stdout every step
+    print0(f"step:{step+1}/{train_steps} loss:{loss_value:.6f} grad_norm:{grad_norm:.4f} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
+    # log to wandb every 10 steps
+    if master_process and _wandb_available and (step + 1) % 10 == 0:
+        try:
+            wandb.log({"train/loss": loss_value, "train/grad_norm": grad_norm}, step=step + 1)
+        except Exception as e:
+            print0(f"wandb log failed at step {step+1}: {e}", console=True)
 
 print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
        f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
+if master_process and _wandb_available:
+    try:
+        wandb.finish()
+    except Exception:
+        pass
 dist.destroy_process_group()
